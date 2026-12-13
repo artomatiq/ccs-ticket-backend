@@ -84,6 +84,7 @@ The system has three runtime planes:
 | `dt-ticket-textract` | DynamoDB stream, `status=validated` | Textract `AnalyzeDocument` (FORMS), key-value extraction, post-processing (case, time parsing, OCR fixups), confidence scoring. | [src/handlers/dt-ticket-textract/index.mjs](src/handlers/dt-ticket-textract/index.mjs) |
 | `dt-ticket-db-reader` | `GET /tickets`, `GET /tickets/{id}` | Driver fetch-by-id (with presigned image URL once `extracted`); admin list by status (via GSI) or full scan. When `?status=populated` is requested, runs two parallel queries against `status-ticketDate-index` (`populated` + `confirmed`) and merges results so the admin sees tickets that failed their sheet write alongside normally populated ones. When `?status=extracted` is requested, queries `status-index` (partition key only) — extracted tickets have no `ticketDate` yet and are excluded from `status-ticketDate-index` due to the missing sort key. | [src/handlers/dt-ticket-db-reader/index.mjs](src/handlers/dt-ticket-db-reader/index.mjs) |
 | `dt-ticket-db-confirm` | `POST /tickets/{id}/confirm` | Server-side validation of edited fields; quarter-hour rounding + amount cap; transactional write of `confirmed` + ticket-number dedup. | [src/handlers/dt-ticket-db-confirm/index.mjs](src/handlers/dt-ticket-db-confirm/index.mjs) |
+| `dt-ticket-delete` | `DELETE /tickets/{id}` (admin only) | Soft delete: conditionally flips `extracted` → `deleted`, stamping `statusMessage`, `deleteReason` (`bad-photo` \| `duplicate` \| `test` \| `other`) and `timestamps.deletedAt`. 409 from any other state; 200 no-op if already `deleted`. Image and row are kept for audit. | [src/handlers/dt-ticket-delete/index.mjs](src/handlers/dt-ticket-delete/index.mjs) |
 | `dt-sheets-writer` | SQS `dt-ticket-confirmed` | Builds the 14-column row, appends to the Invoice spreadsheet via Sheets API, transactionally flips `confirmed` → `populated`. | [src/handlers/dt-sheets-writer/index.mjs](src/handlers/dt-sheets-writer/index.mjs) |
 | `dt-invoice-generator` | `POST /invoices` (admin only) | `BatchGet` selected tickets, forwards to Apps Script with shared secret, transactionally flips `populated` → `invoiced`. | [src/handlers/dt-invoice-generator/index.mjs](src/handlers/dt-invoice-generator/index.mjs) |
 | `dt-invoice-pdf` | `GET /invoices/{fileId}` (admin only) | Drive PDF proxy. Parses a Drive file ID, fetches the PDF bytes via the service account (readonly Drive scope), returns base64-encoded `application/pdf`. | [src/handlers/dt-invoice-pdf/index.mjs](src/handlers/dt-invoice-pdf/index.mjs) |
@@ -157,11 +158,13 @@ stateDiagram-v2
     extracting --> extracted: dt-ticket-textract (success)
     extracting --> failed: dt-ticket-textract (catch)
     extracted --> confirmed: dt-ticket-db-confirm
+    extracted --> deleted: dt-ticket-delete (admin)
     confirmed --> populated: dt-sheets-writer
     populated --> invoiced: dt-invoice-generator
     invoiced --> [*]
     rejected --> [*]
     failed --> [*]
+    deleted --> [*]
 ```
 
 Every transition is a conditional DynamoDB write: the `UpdateCommand` carries `ConditionExpression: #status = :<prev>`, so two consumers racing the same event can both fire and only the first one wins. `ConditionalCheckFailedException` is then treated as a normal no-op, not an error.
@@ -175,11 +178,12 @@ Every transition is a conditional DynamoDB write: the `UpdateCommand` carries `C
 | `extracting` | `dt-ticket-textract` ([L99-L116](src/handlers/dt-ticket-textract/index.mjs#L99-L116)) | `status = validated` | `timestamps.extractingAt` |
 | `extracted` | `dt-ticket-textract` ([L282-L300](src/handlers/dt-ticket-textract/index.mjs#L282-L300)) | `status = extracting` | `extraction = { data, confidence, apex }`, `timestamps.extractedAt` |
 | `failed` | `dt-ticket-textract` ([L306-L324](src/handlers/dt-ticket-textract/index.mjs#L306-L324)) | `status = extracting` | `statusMessage`, `timestamps.failedAt` |
+| `deleted` | `dt-ticket-delete` ([src/handlers/dt-ticket-delete/index.mjs](src/handlers/dt-ticket-delete/index.mjs)) | `status = extracted` | `statusMessage`, `deleteReason`, `timestamps.deletedAt` |
 | `confirmed` | `dt-ticket-db-confirm` ([L163-L199](src/handlers/dt-ticket-db-confirm/index.mjs#L163-L199)) | `status = extracted` + `attribute_not_exists(ticketNumber)` in `dt-ticket-numbers` (transaction) | `confirmedData`, `ticketDate`, `hours`, `amount`, `rate`, `timestamps.confirmedAt` |
 | `populated` | `dt-sheets-writer` ([L100-L132](src/handlers/dt-sheets-writer/index.mjs#L100-L132)) | `status = confirmed` (transaction also stamps ticket-number row with `status: populated`, `populatedAt`) | `timestamps.populatedAt` |
 | `invoiced` | `dt-invoice-generator` ([L148-L168](src/handlers/dt-invoice-generator/index.mjs#L148-L168)) | `status = populated` (transaction over all selected `ticketIds`) | `invoiceId`, `invoicePdfUrl`, `timestamps.invoicedTimestamp` |
 
-Terminal states: `rejected`, `failed`, `invoiced`. `extracting` and `confirmed` are *transient* states — they represent "claimed but not yet finished" and require external assistance (retries, SQS redelivery, or a future `TicketStageRecovery` sweeper that is not implemented in the repo today) to clear if the worker dies between the claim and the next durable write.
+Terminal states: `rejected`, `failed`, `invoiced`, `deleted`. Only `extracted` tickets can be deleted today; `confirmed` / `populated` have side effects outside DynamoDB (ticket-number claim, Google Sheet row) and are out of scope. `extracting` and `confirmed` are *transient* states — they represent "claimed but not yet finished" and require external assistance (retries, SQS redelivery, or a future `TicketStageRecovery` sweeper that is not implemented in the repo today) to clear if the worker dies between the claim and the next durable write.
 
 ---
 
