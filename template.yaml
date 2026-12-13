@@ -43,6 +43,7 @@ Resources:
                 AllowMethods:
                     - GET
                     - POST
+                    - DELETE
                     - OPTIONS
                 AllowHeaders:
                     - Content-Type
@@ -389,6 +390,37 @@ Resources:
             BuildProperties:
                 EntryPoints:
                     - handlers/dt-ticket-db-confirm/index.mjs
+                Target: es2022
+                Sourcemap: true
+                External:
+                    - "@aws-sdk/*"
+
+    TicketDelete:
+        Type: AWS::Serverless::Function
+        Properties:
+            FunctionName: !Sub "dt-ticket-delete-${Stage}"
+            CodeUri: src/
+            Handler: handlers/dt-ticket-delete/index.handler
+            Environment:
+                Variables:
+                    TICKET_TABLE: !Sub "dt-tickets-${Stage}"
+            Policies:
+                - Statement:
+                      - Effect: Allow
+                        Action: dynamodb:UpdateItem
+                        Resource: !GetAtt TicketTable.Arn
+            Events:
+                Delete:
+                    Type: HttpApi
+                    Properties:
+                        ApiId: !Ref Api
+                        Path: /tickets/{ticketId}
+                        Method: DELETE
+        Metadata:
+            BuildMethod: esbuild
+            BuildProperties:
+                EntryPoints:
+                    - handlers/dt-ticket-delete/index.mjs
                 Target: es2022
                 Sourcemap: true
                 External:
