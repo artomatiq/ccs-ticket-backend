@@ -1,0 +1,113 @@
+name: Build & deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage to deploy
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}-${{ inputs.stage || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  # Every PR and push: lint the template and make sure it builds. No AWS access.
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - run: npm install -g esbuild
+      - run: sam validate --lint
+      - run: sam build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sam-build
+          path: .aws-sam/build
+          include-hidden-files: true
+          retention-days: 3
+
+  # Push to main (or manual run with stage=dev): deploy dev automatically.
+  deploy-dev:
+    needs: build
+    if: >
+      (github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.stage == 'dev')
+    runs-on: ubuntu-24.04-arm
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      SMOKE_PASSCODE: ${{ secrets.SMOKE_PASSCODE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sam-build
+          path: .aws-sam/build
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: sam deploy (dev)
+        run: >
+          sam deploy --config-env dev
+          --role-arn "${{ vars.AWS_CFN_EXEC_ROLE_ARN }}"
+          --no-confirm-changeset --no-fail-on-empty-changeset
+      - name: Smoke test
+        if: env.SMOKE_PASSCODE != ''
+        run: |
+          API=$(aws cloudformation describe-stacks --stack-name dt-backend-dev \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          ./scripts/smoke.sh "$API"
+
+  # Manual only: Actions tab → Build & deploy → Run workflow → stage=prod.
+  # The "prod" environment's required reviewer must approve before it runs.
+  deploy-prod:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.stage == 'prod' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    environment: prod
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sam-build
+          path: .aws-sam/build
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: sam deploy (prod)
+        run: >
+          sam deploy --config-env prod
+          --role-arn "${{ vars.AWS_CFN_EXEC_ROLE_ARN }}"
+          --no-confirm-changeset --no-fail-on-empty-changeset
