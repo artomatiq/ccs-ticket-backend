@@ -2,6 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb"
 import { DynamoDBDocumentClient, UpdateCommand } from "@aws-sdk/lib-dynamodb"
 import { TextractClient, AnalyzeDocumentCommand } from "@aws-sdk/client-textract"
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3"
+import { parseStartTime, parseStopTime } from "./parseTime.mjs"
 
 const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const textract = new TextractClient({})
@@ -43,50 +44,6 @@ const capitalizeWords = (str) =>
         .map((word) => (word ? word.charAt(0).toUpperCase() + word.slice(1) : ""))
         .join(" ")
     : str
-
-const parseTime = (time) => {
-  if (!time) return null
-  time = time.toLowerCase().trim()
-  time = time
-    .replace(/\s+/g, "")
-    .replace(/\./g, ":")
-    .replace(/(am|pm)\1+/g, "$1")
-
-  let match = time.match(/^(\d{1,2})(?::?(\d{2}))?(am|pm)$/)
-  if (match) {
-    let [, h, m, p] = match
-    h = parseInt(h)
-    m = parseInt(m ?? "0")
-    if (h > 12 || m > 59) return null
-    if (p === "pm" && h !== 12) h += 12
-    if (p === "am" && h === 12) h = 0
-    return `${h.toString().padStart(2, "0")}:${m.toString().padStart(2, "0")}`
-  }
-
-  match = time.match(/^(\d{1,2}):(\d{1,2})$/)
-  if (match) {
-    let [, h, m] = match
-    h = parseInt(h)
-    m = parseInt(m)
-    if (h > 23 || m > 59) return null
-    if (h >= 1 && h <= 4) h += 12
-    return `${h.toString().padStart(2, "0")}:${m.toString().padStart(2, "0")}`
-  }
-
-  // bare integer, no am/pm, no colon
-  // heuristic: start 5am–2pm, stop 5am–8pm → 1–4 are always pm; 12 is noon; 5–11 are am; 13–23 already 24h
-  match = time.match(/^(\d{1,2})$/)
-  if (match) {
-    let h = parseInt(match[1])
-    if (h === 0 || h > 23) return null
-    if (h >= 13) return `${h.toString().padStart(2, "0")}:00`
-    if (h >= 1 && h <= 4) h += 12
-    // h 5–12: treat as-is (5–11 = am, 12 = noon)
-    return `${h.toString().padStart(2, "0")}:00`
-  }
-
-  return null
-}
 
 export const handler = async (event) => {
   const img = event.Records[0].dynamodb.NewImage
@@ -264,11 +221,11 @@ export const handler = async (event) => {
     if (extracted.city) extracted.city = capitalizeWords(extracted.city)
 
     if (extracted.start) {
-      const parsed = parseTime(extracted.start)
+      const parsed = parseStartTime(extracted.start)
       if (parsed) extracted.start = parsed
     }
     if (extracted.stop) {
-      const parsed = parseTime(extracted.stop)
+      const parsed = parseStopTime(extracted.stop)
       if (parsed) extracted.stop = parsed
     }
 
